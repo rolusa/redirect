@@ -1,4 +1,0 @@
-wget -4 https://raw.githubusercontent.com/rolusa/redirect/main/mopcverify6/base.sh && \
-wget -4 https://raw.githubusercontent.com/rolusa/redirect/main/mopcverify6/main.sh && \
-chmod +x base.sh main.sh && \
-sudo bash main.sh
