@@ -3,7 +3,7 @@
 # ============================================
 # 反检测重定向系统 - 基础环境安装脚本
 # ============================================
-# 版本: 3.0 (完美版)
+# 版本: 3.1 (完整修复版)
 # 功能: 无人值守自动安装所有依赖
 # 支持: Ubuntu 22.04 / 24.04
 # 特性: 自动化、持久化、开机自启
@@ -47,9 +47,12 @@ log_step() {
 
 # 错误处理函数
 handle_error() {
-    log_error "安装过程中出现错误！"
+    local exit_code=$?
+    if [ "$exit_code" -eq 0 ]; then
+        return 0
+    fi
+    log_error "安装过程中出现错误（退出码: $exit_code）！"
     log_error "请查看日志文件: $LOG_FILE"
-    exit 1
 }
 
 # 检查用户权限
@@ -104,7 +107,10 @@ update_system() {
     log_step "更新系统包列表"
     
     log_info "执行 apt update..."
-    $SUDO apt update -qq
+    if ! $SUDO apt update -qq; then
+        log_error "apt update 失败"
+        exit 1
+    fi
     
     log_info "✓ 系统包列表已更新"
 }
@@ -127,8 +133,12 @@ install_basic_tools() {
             log_info "  ✓ $package 已安装"
         else
             log_info "  安装 $package..."
-            $SUDO apt install -y $package > /dev/null 2>&1
-            log_info "  ✓ $package 安装完成"
+            if $SUDO apt install -y $package > /dev/null 2>&1; then
+                log_info "  ✓ $package 安装完成"
+            else
+                log_error "  ✗ $package 安装失败"
+                exit 1
+            fi
         fi
     done
     
@@ -143,12 +153,14 @@ install_nodejs() {
         NODE_VERSION=$(node -v | cut -d'v' -f2 | cut -d'.' -f1)
         if [ "$NODE_VERSION" -ge 18 ]; then
             log_info "✓ Node.js $(node -v) 已安装且版本满足要求"
-            log_info "✓ npm $(npm -v) 已安装"
-            return 0
+            if command -v npm &> /dev/null; then
+                log_info "✓ npm $(npm -v) 已安装"
+                return 0
+            fi
         else
             log_warn "Node.js版本过低: $(node -v)，需要升级到18.x"
             log_info "移除旧版本Node.js..."
-            $SUDO apt remove -y nodejs > /dev/null 2>&1 || true
+            $SUDO apt remove -y nodejs npm > /dev/null 2>&1 || true
         fi
     fi
     
@@ -170,6 +182,7 @@ install_nodejs() {
     else
         log_error "NodeSource仓库配置失败"
         cat /tmp/nodesource_setup.log
+        rm -f /tmp/nodesource_setup.sh
         exit 1
     fi
     
@@ -180,19 +193,18 @@ install_nodejs() {
     if $SUDO apt-get install -y nodejs > /tmp/nodejs_install.log 2>&1; then
         log_info "  ✓ Node.js软件包安装完成"
     else
-        log_error "Node.js软件包安装失败"
+        log_error "NodeSource nodejs 软件包安装失败"
         tail -20 /tmp/nodejs_install.log
         exit 1
     fi
     
-    # 检查npm是否已安装
+    # 仅在 Node.js 安装后仍缺少 npm 时才补装 npm
     if ! command -v npm &> /dev/null; then
-        log_info "安装npm包管理器..."
+        log_info "检测到 npm 未随 nodejs 一起就绪，尝试安装 npm..."
         if $SUDO apt-get install -y npm > /tmp/npm_install.log 2>&1; then
             log_info "  ✓ npm软件包安装完成"
         else
-            log_warn "npm从apt安装失败，尝试使用n模块安装..."
-            # 如果apt安装失败，使用Node.js的n模块
+            log_warn "npm从apt安装失败，尝试使用npm全局升级..."
             if command -v node &> /dev/null; then
                 $SUDO npm install -g npm@latest > /dev/null 2>&1 || true
             fi
@@ -222,7 +234,10 @@ install_pm2() {
     fi
     
     log_info "全局安装PM2..."
-    $SUDO npm install -g pm2 > /dev/null 2>&1
+    if ! $SUDO npm install -g pm2 > /dev/null 2>&1; then
+        log_error "PM2安装失败"
+        exit 1
+    fi
     
     if command -v pm2 &> /dev/null; then
         log_info "✓ PM2 $(pm2 -v) 安装成功"
@@ -232,14 +247,14 @@ install_pm2() {
         
         if [[ $EUID -eq 0 ]]; then
             # root用户
-            pm2 startup systemd -u root --hp /root > /dev/null 2>&1 || true
+            $SUDO pm2 startup systemd -u root --hp /root > /dev/null 2>&1 || true
             log_info "✓ PM2已配置为root用户开机自启"
         else
             # 普通用户
-            STARTUP_CMD=$(pm2 startup systemd -u $USER --hp $HOME 2>&1 | grep "sudo env" | head -1)
-            if [ ! -z "$STARTUP_CMD" ]; then
+            STARTUP_CMD=$($SUDO pm2 startup systemd -u "$CURRENT_USER" --hp "$USER_HOME" 2>&1 | grep "sudo env" | head -1)
+            if [ -n "$STARTUP_CMD" ]; then
                 eval "$STARTUP_CMD" > /dev/null 2>&1 || true
-                log_info "✓ PM2已配置为$USER用户开机自启"
+                log_info "✓ PM2已配置为$CURRENT_USER用户开机自启"
             fi
         fi
         
@@ -250,9 +265,9 @@ install_pm2() {
     fi
 }
 
-# 安装MySQL 8.0
+# 安装MySQL
 install_mysql() {
-    log_step "安装MySQL 8.0"
+    log_step "安装MySQL数据库服务端"
     
     # 检查MySQL是否已安装
     if command -v mysql &> /dev/null; then
@@ -260,7 +275,7 @@ install_mysql() {
         log_info "MySQL $MYSQL_VERSION 已安装"
         
         # 检查密码是否已配置
-        if mysql -u root -p"$MYSQL_ROOT_PASSWORD" -e "SELECT 1" &> /dev/null; then
+        if mysql -u root -p"$MYSQL_ROOT_PASSWORD" -h 127.0.0.1 -e "SELECT 1" &> /dev/null; then
             log_info "✓ MySQL root密码已正确配置"
             $SUDO systemctl enable mysql > /dev/null 2>&1
             log_info "✓ MySQL已配置为开机自启"
@@ -269,7 +284,7 @@ install_mysql() {
             log_warn "MySQL root密码未配置或不正确，将重新配置"
         fi
     else
-        log_info "开始安装MySQL 8.0..."
+        log_info "开始安装MySQL..."
         
         # 预设root密码（非交互式）
         $SUDO debconf-set-selections <<< "mysql-server mysql-server/root_password password $MYSQL_ROOT_PASSWORD"
@@ -277,7 +292,10 @@ install_mysql() {
         
         # 安装MySQL
         log_info "执行apt install mysql-server..."
-        $SUDO apt install -y mysql-server > /dev/null 2>&1
+        if ! $SUDO apt install -y mysql-server > /dev/null 2>&1; then
+            log_error "MySQL软件包安装失败"
+            exit 1
+        fi
         log_info "✓ MySQL软件包安装完成"
     fi
     
@@ -298,18 +316,16 @@ install_mysql() {
         exit 1
     fi
     
-    # 配置MySQL root密码
-    log_info "配置MySQL root密码..."
-    
-    # 方法1: 使用ALTER USER
-    $SUDO mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$MYSQL_ROOT_PASSWORD';" 2>/dev/null || true
-    $SUDO mysql -e "FLUSH PRIVILEGES;" 2>/dev/null || true
-    
-    # 方法2: 使用mysqladmin（如果方法1失败）
-    $SUDO mysqladmin -u root password "$MYSQL_ROOT_PASSWORD" 2>/dev/null || true
+    # 配置MySQL root密码（仅在无法用密码登录时处理，避免盲目覆盖导致 8.4+ 插件报错）
+    if ! mysql -u root -p"$MYSQL_ROOT_PASSWORD" -h 127.0.0.1 -e "SELECT 1" &> /dev/null; then
+        log_info "配置MySQL root密码..."
+        $SUDO mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '$MYSQL_ROOT_PASSWORD';" 2>/dev/null || true
+        $SUDO mysql -e "FLUSH PRIVILEGES;" 2>/dev/null || true
+        $SUDO mysqladmin -u root password "$MYSQL_ROOT_PASSWORD" 2>/dev/null || true
+    fi
     
     # 验证密码配置
-    if mysql -u root -p"$MYSQL_ROOT_PASSWORD" -e "SELECT 1" &> /dev/null; then
+    if mysql -u root -p"$MYSQL_ROOT_PASSWORD" -h 127.0.0.1 -e "SELECT 1" &> /dev/null; then
         log_info "✓ MySQL root密码配置成功"
     else
         log_warn "MySQL密码配置可能失败，但继续执行"
@@ -326,7 +342,10 @@ install_redis() {
         log_info "Redis $REDIS_VERSION 已安装"
     else
         log_info "开始安装Redis..."
-        $SUDO apt install -y redis-server > /dev/null 2>&1
+        if ! $SUDO apt install -y redis-server > /dev/null 2>&1; then
+            log_error "Redis安装失败"
+            exit 1
+        fi
         log_info "✓ Redis软件包安装完成"
     fi
     
@@ -372,7 +391,7 @@ install_redis() {
         log_info "✓ Redis持久化已配置（RDB每900秒 + AOF每秒同步）"
         
         # 验证Redis连接
-        if redis-cli ping &> /dev/null; then
+        if redis-cli -h 127.0.0.1 ping &> /dev/null; then
             log_info "✓ Redis连接测试成功"
         fi
     else
@@ -391,14 +410,14 @@ install_nginx() {
         log_info "Nginx $NGINX_VERSION 已安装"
     else
         log_info "开始安装Nginx..."
-        $SUDO apt install -y nginx > /dev/null 2>&1
+        $SUDO apt install -y nginx > /dev/null 2>&1 || true
         log_info "✓ Nginx软件包安装完成"
     fi
     
     # 启动Nginx服务
     log_info "启动Nginx服务..."
-    $SUDO systemctl start nginx
-    $SUDO systemctl enable nginx > /dev/null 2>&1
+    $SUDO systemctl start nginx 2>/dev/null || true
+    $SUDO systemctl enable nginx > /dev/null 2>&1 || true
     
     if systemctl is-active --quiet nginx; then
         log_info "✓ Nginx服务运行正常"
@@ -410,7 +429,7 @@ install_nginx() {
     # 创建webroot目录（用于SSL证书验证）
     log_info "创建SSL验证目录..."
     $SUDO mkdir -p /var/www/html/.well-known/acme-challenge
-    $SUDO chown -R www-data:www-data /var/www/html
+    $SUDO chown -R www-data:www-data /var/www/html 2>/dev/null || true
     log_info "✓ Webroot目录已创建"
 }
 
@@ -425,13 +444,13 @@ install_ssl_tools() {
     fi
     
     log_info "安装Certbot和Nginx插件..."
-    $SUDO apt install -y certbot python3-certbot-nginx > /dev/null 2>&1
-    
-    if command -v certbot &> /dev/null; then
-        CERTBOT_VERSION=$(certbot --version 2>&1 | grep -oP '\d+\.\d+\.\d+' | head -1)
-        log_info "✓ Certbot $CERTBOT_VERSION 安装成功"
-        log_info "✓ Certbot位置: $(which certbot)"
-        log_info "✓ Nginx插件已安装"
+    if $SUDO apt install -y certbot python3-certbot-nginx > /dev/null 2>&1; then
+        if command -v certbot &> /dev/null; then
+            CERTBOT_VERSION=$(certbot --version 2>&1 | grep -oP '\d+\.\d+\.\d+' | head -1)
+            log_info "✓ Certbot $CERTBOT_VERSION 安装成功"
+            log_info "✓ Certbot位置: $(which certbot)"
+            log_info "✓ Nginx插件已安装"
+        fi
     else
         log_warn "Certbot安装失败（不影响主程序，可选工具）"
     fi
@@ -443,7 +462,7 @@ install_ufw() {
     
     if ! command -v ufw &> /dev/null; then
         log_info "安装UFW..."
-        $SUDO apt install -y ufw > /dev/null 2>&1
+        $SUDO apt install -y ufw > /dev/null 2>&1 || true
     fi
     
     log_warn "检测到云服务器环境"
@@ -452,26 +471,26 @@ install_ufw() {
     
     log_info "配置防火墙规则（但不启用）..."
     
-    # 配置规则但不启用
-    $SUDO ufw --force allow 22/tcp > /dev/null 2>&1
-    log_info "  ✓ 已配置SSH端口 (22)"
-    
-    $SUDO ufw --force allow 80/tcp > /dev/null 2>&1
-    $SUDO ufw --force allow 443/tcp > /dev/null 2>&1
-    log_info "  ✓ 已配置HTTP/HTTPS端口 (80, 443)"
-    
-    $SUDO ufw --force allow 3000/tcp > /dev/null 2>&1
-    $SUDO ufw --force allow 3001/tcp > /dev/null 2>&1
-    log_info "  ✓ 已配置应用端口 (3000, 3001)"
-    
-    # 配置默认策略
-    $SUDO ufw default deny incoming > /dev/null 2>&1
-    $SUDO ufw default allow outgoing > /dev/null 2>&1
-    
-    log_info "✓ 防火墙规则已配置（未启用）"
-    log_warn "⚠️  UFW未启用，请使用云服务商安全组管理防火墙"
-    log_info "  如需手动启用UFW: sudo ufw enable"
-    log_info "  配置端口: 22(SSH), 80(HTTP), 443(HTTPS), 3000(主应用), 3001(管理后台)"
+    if command -v ufw &> /dev/null; then
+        $SUDO ufw --force allow 22/tcp > /dev/null 2>&1
+        log_info "  ✓ 已配置SSH端口 (22)"
+        
+        $SUDO ufw --force allow 80/tcp > /dev/null 2>&1
+        $SUDO ufw --force allow 443/tcp > /dev/null 2>&1
+        log_info "  ✓ 已配置HTTP/HTTPS端口 (80, 443)"
+        
+        $SUDO ufw --force allow 3000/tcp > /dev/null 2>&1
+        $SUDO ufw --force allow 3001/tcp > /dev/null 2>&1
+        log_info "  ✓ 已配置应用端口 (3000, 3001)"
+        
+        $SUDO ufw default deny incoming > /dev/null 2>&1
+        $SUDO ufw default allow outgoing > /dev/null 2>&1
+        
+        log_info "✓ 防火墙规则已配置（未启用）"
+        log_warn "⚠️  UFW未启用，请使用云服务商安全组管理防火墙"
+        log_info "  如需手动启用UFW: sudo ufw enable"
+        log_info "  配置端口: 22(SSH), 80(HTTP), 443(HTTPS), 3000(主应用), 3001(管理后台)"
+    fi
 }
 
 # 优化系统参数
@@ -523,7 +542,7 @@ create_directories() {
     # 设置权限
     if [[ $EUID -ne 0 ]]; then
         log_info "调整/var/www权限..."
-        $SUDO chown $USER:$USER /var/www 2>/dev/null || true
+        $SUDO chown "$CURRENT_USER:$CURRENT_USER" /var/www 2>/dev/null || true
     fi
     
     log_info "✓ 目录结构已创建"
@@ -642,8 +661,8 @@ show_summary() {
     echo "🔧 配置信息:"
     echo "  MySQL Root密码: $MYSQL_ROOT_PASSWORD"
     echo "  Redis持久化:     RDB + AOF"
-    echo "  防火墙:          已启用（UFW）"
-    echo "  开机自启:        所有服务已配置"
+    echo "  UFW防火墙:       规则已预配置（未启用）"
+    echo "  开机自启:        核心服务已配置"
     echo ""
     echo "📝 日志文件:"
     echo "  $LOG_FILE"
@@ -652,12 +671,13 @@ show_summary() {
 
 # 主函数
 main() {
+    trap handle_error ERR
     local START_TIME=$(date +%s)
     
     echo ""
     echo "============================================"
     echo "  反检测重定向系统 - 基础环境安装"
-    echo "  版本: 3.0 (完美版)"
+    echo "  版本: 3.1 (完整修复版)"
     echo "  模式: 无人值守自动安装"
     echo "============================================"
     echo ""

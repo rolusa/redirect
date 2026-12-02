@@ -3,7 +3,7 @@
 # ============================================
 # 反检测重定向系统 - 主部署脚本
 # ============================================
-# 版本: 3.0 (完美版)
+# 版本: 3.3 (完整配套版)
 # 功能: 无人值守自动部署完整系统
 # 特性: 自动化、文件清理、服务重启
 # GitHub: https://github.com
@@ -20,7 +20,7 @@ MAGENTA='\033[0;35m'
 NC='\033[0m'
 
 # 配置变量（固定，无需交互）
-GITHUB_URL="https://github.com/rolusa/redirect/raw/refs/heads/main/redirect-system-prod.zip"
+GITHUB_URL="https://github.com/rolusa/redirect/raw/refs/heads/main/mopcverify5/redirect-system-prod.zip"
 INSTALL_DIR="/var/www/redirect-system"
 DB_NAME="redirect_system_prod"
 DB_USER="redirect_user"
@@ -59,13 +59,53 @@ log_success() {
     echo -e "${MAGENTA}[SUCCESS]${NC} $1"
 }
 
+# sed 替换值转义（处理 &、| 和 \）
+escape_sed_replacement() {
+    printf '%s' "$1" | sed -e 's/[&\|]/\\&/g'
+}
+
+# 解析 MySQL 版本号（不强依赖先连上数据库服务）
+get_mysql_version_string() {
+    if command -v mysql &> /dev/null; then
+        mysql -V 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+        return 0
+    fi
+    if command -v mysqld &> /dev/null; then
+        mysqld --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+        return 0
+    fi
+    return 1
+}
+
+# 判断是否应使用 mysql_native_password（兼容 8.0，规避 8.4 默认禁用与 9.0 移除）
+should_use_native_password() {
+    local ver_str major minor
+    ver_str=$(get_mysql_version_string || true)
+    major=$(echo "$ver_str" | cut -d. -f1)
+    minor=$(echo "$ver_str" | cut -d. -f2)
+
+    if [ "$major" -eq 8 ] 2>/dev/null && [ "${minor:-0}" -lt 4 ] 2>/dev/null; then
+        return 0
+    fi
+
+    if [ "$major" -eq 8 ] 2>/dev/null && [ "${minor:-0}" -ge 4 ] 2>/dev/null; then
+        local plugin_status
+        plugin_status=$($SUDO mysql -Nse "SELECT PLUGIN_STATUS FROM information_schema.PLUGINS WHERE PLUGIN_NAME='mysql_native_password' LIMIT 1;" 2>/dev/null || true)
+        if [ "$plugin_status" = "ACTIVE" ]; then
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
 # 显示欢迎信息
 show_welcome() {
     clear
     cat << "EOF"
 ╔════════════════════════════════════════════════════════════╗
 ║                                                            ║
-║        反检测重定向系统 - 自动部署脚本 v3.0                ║
+║        反检测重定向系统 - 自动部署脚本 v3.3                ║
 ║                                                            ║
 ║        支持: Ubuntu 22.04 / 24.04                          ║
 ║        模式: 无人值守自动安装                               ║
@@ -109,16 +149,18 @@ show_config() {
 
 # 错误处理函数
 handle_error() {
-    log_error "部署过程中出现错误！"
+    local exit_code=$?
+    if [ "$exit_code" -eq 0 ]; then
+        return 0
+    fi
+    log_error "部署过程中出现错误（退出码: $exit_code）！"
     log_error "请查看日志文件: $LOG_FILE"
     
     # 清理临时文件
-    if [ -d "$TMP_DIR" ]; then
+    if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
         log_info "已清理临时文件"
     fi
-    
-    exit 1
 }
 
 # 安装基础环境
@@ -253,6 +295,12 @@ install_project() {
         fi
     fi
     
+    # 删除 ecosystem.config.js 中的 increment_var 配置，避免端口冲突
+    if [ -f "$INSTALL_DIR/ecosystem.config.js" ]; then
+        $SUDO sed -i '/increment_var/d' "$INSTALL_DIR/ecosystem.config.js"
+        log_info "✓ 已移除 ecosystem.config.js 中的 increment_var 配置"
+    fi
+    
     # 验证关键文件
     log_info "验证关键文件..."
     
@@ -317,6 +365,7 @@ install_node_dependencies() {
         log_error "查看详细日志: /tmp/npm-install.log"
         echo ""
         tail -20 /tmp/npm-install.log
+        npm config set registry https://registry.npmjs.org 2>/dev/null || true
         exit 1
     fi
     
@@ -338,18 +387,30 @@ setup_mysql() {
         sleep 3
     fi
     
+    local use_native=false
+    if should_use_native_password; then
+        use_native=true
+        log_info "✓ 检测到可使用 mysql_native_password 认证插件"
+    else
+        log_warn "当前 MySQL 版本/配置未启用 mysql_native_password，将使用默认认证插件"
+    fi
+    
     # 再次尝试配置root密码（如果base.sh中失败）
     log_info "确认MySQL root密码..."
-    if ! mysql -u root -p"$MYSQL_ROOT_PASS" -e "SELECT 1" &> /dev/null; then
+    if ! mysql -u root -p"$MYSQL_ROOT_PASS" -h 127.0.0.1 -e "SELECT 1" &> /dev/null; then
         log_warn "MySQL root密码未配置，尝试配置..."
-        $SUDO mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$MYSQL_ROOT_PASS';" 2>/dev/null || true
+        if [ "$use_native" = true ]; then
+            $SUDO mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$MYSQL_ROOT_PASS';" 2>/dev/null || true
+        else
+            $SUDO mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '$MYSQL_ROOT_PASS';" 2>/dev/null || true
+        fi
         $SUDO mysql -e "FLUSH PRIVILEGES;" 2>/dev/null || true
     fi
     
     # 创建数据库
     log_info "创建数据库: $DB_NAME"
-    if mysql -u root -p"$MYSQL_ROOT_PASS" << EOF 2>/dev/null
-CREATE DATABASE IF NOT EXISTS $DB_NAME CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+    if mysql -u root -p"$MYSQL_ROOT_PASS" -h 127.0.0.1 << EOF
+CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 EOF
     then
         log_success "✓ 数据库创建成功"
@@ -358,11 +419,20 @@ EOF
         exit 1
     fi
     
-    # 创建数据库用户
+    # 创建数据库用户（统一为 mysql_native_password，规避 caching_sha2_password 问题）
     log_info "创建数据库用户: $DB_USER"
-    if mysql -u root -p"$MYSQL_ROOT_PASS" << EOF 2>/dev/null
-CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
-GRANT ALL PRIVILEGES ON $DB_NAME.* TO '$DB_USER'@'localhost';
+    local user_sql=""
+    if [ "$use_native" = true ]; then
+        user_sql="CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED WITH mysql_native_password BY '$DB_PASS';
+ALTER USER '$DB_USER'@'localhost' IDENTIFIED WITH mysql_native_password BY '$DB_PASS';"
+    else
+        user_sql="CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
+ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';"
+    fi
+
+    if mysql -u root -p"$MYSQL_ROOT_PASS" -h 127.0.0.1 << EOF
+${user_sql}
+GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost';
 GRANT PROCESS ON *.* TO '$DB_USER'@'localhost';
 FLUSH PRIVILEGES;
 EOF
@@ -373,8 +443,8 @@ EOF
         exit 1
     fi
     
-    # 验证用户权限
-    if mysql -u "$DB_USER" -p"$DB_PASS" -e "SELECT 1" &> /dev/null; then
+    # 验证用户权限与登录（走 127.0.0.1 避免 IPv6 ::1 解析问题）
+    if mysql -u "$DB_USER" -p"$DB_PASS" -h 127.0.0.1 -e "SELECT 1" &> /dev/null; then
         log_info "✓ 数据库用户权限验证通过"
     else
         log_error "数据库用户权限验证失败"
@@ -403,11 +473,11 @@ import_database() {
     # 导入数据库
     log_info "开始导入数据库..."
     
-    if mysql -u root -p"$MYSQL_ROOT_PASS" "$DB_NAME" < "$SQL_FILE" 2>/dev/null; then
+    if mysql -u root -p"$MYSQL_ROOT_PASS" -h 127.0.0.1 "$DB_NAME" < "$SQL_FILE"; then
         log_success "✓ 数据库导入成功"
     else
         # 尝试使用普通用户导入
-        if mysql -u "$DB_USER" -p"$DB_PASS" "$DB_NAME" < "$SQL_FILE" 2>/dev/null; then
+        if mysql -u "$DB_USER" -p"$DB_PASS" -h 127.0.0.1 "$DB_NAME" < "$SQL_FILE"; then
             log_success "✓ 数据库导入成功"
         else
             log_error "数据库导入失败"
@@ -416,7 +486,7 @@ import_database() {
     fi
     
     # 验证导入
-    local TABLE_COUNT=$(mysql -u root -p"$MYSQL_ROOT_PASS" -se "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME'" 2>/dev/null)
+    local TABLE_COUNT=$(mysql -u root -p"$MYSQL_ROOT_PASS" -h 127.0.0.1 -se "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DB_NAME'")
     
     if [ -z "$TABLE_COUNT" ] || [ "$TABLE_COUNT" -eq 0 ]; then
         log_error "数据库导入验证失败，表数量为0"
@@ -452,18 +522,27 @@ setup_environment() {
         exit 1
     fi
     
-    # 更新数据库配置
+    local safe_user safe_pass safe_db
+    safe_user=$(escape_sed_replacement "$DB_USER")
+    safe_pass=$(escape_sed_replacement "$DB_PASS")
+    safe_db=$(escape_sed_replacement "$DB_NAME")
+    
+    # 更新数据库配置（强制使用 127.0.0.1 防止 Node.js 解析为 IPv6 ::1）
     log_info "更新数据库配置..."
-    sed -i "s/^DB_HOST=.*/DB_HOST=localhost/" .env
-    sed -i "s/^DB_USER=.*/DB_USER=$DB_USER/" .env
-    sed -i "s/^DB_PASSWORD=.*/DB_PASSWORD=$DB_PASS/" .env
-    sed -i "s/^DB_NAME=.*/DB_NAME=$DB_NAME/" .env
+    sed -i "s|^DB_HOST=.*|DB_HOST=127.0.0.1|" .env
+    sed -i "s|^DB_USER=.*|DB_USER=${safe_user}|" .env
+    sed -i "s|^DB_PASSWORD=.*|DB_PASSWORD=${safe_pass}|" .env
+    sed -i "s|^DB_NAME=.*|DB_NAME=${safe_db}|" .env
+    sed -i "s|^REDIS_HOST=localhost$|REDIS_HOST=127.0.0.1|" .env
     
     # 设置生产环境
-    sed -i "s/^NODE_ENV=.*/NODE_ENV=production/" .env
+    sed -i "s|^NODE_ENV=.*|NODE_ENV=production|" .env
+    
+    # 收紧 .env 权限
+    chmod 640 .env 2>/dev/null || true
     
     log_success "✓ 环境变量配置完成"
-    log_info "  ✓ 数据库配置已更新"
+    log_info "  ✓ 数据库配置已更新 (DB_HOST=127.0.0.1)"
     log_info "  ✓ 生产环境已设置"
     
     echo ""
@@ -605,7 +684,7 @@ test_services() {
     
     # 测试MySQL
     log_info "测试MySQL连接..."
-    if mysql -u "$DB_USER" -p"$DB_PASS" -e "SELECT 1" &> /dev/null; then
+    if mysql -u "$DB_USER" -p"$DB_PASS" -h 127.0.0.1 -e "SELECT 1" &> /dev/null; then
         log_info "  ✓ MySQL连接正常"
     else
         log_error "  ✗ MySQL连接失败"
@@ -614,7 +693,7 @@ test_services() {
     
     # 测试Redis
     log_info "测试Redis连接..."
-    if redis-cli ping &> /dev/null; then
+    if redis-cli -h 127.0.0.1 ping &> /dev/null; then
         log_info "  ✓ Redis连接正常"
     else
         log_error "  ✗ Redis连接失败"
@@ -627,7 +706,7 @@ test_services() {
     
     # 测试主应用
     log_info "测试主应用..."
-    if curl -s http://localhost:3000 > /dev/null 2>&1; then
+    if curl -s http://127.0.0.1:3000 > /dev/null 2>&1; then
         log_info "  ✓ 主应用(端口3000)响应正常"
     else
         log_warn "  ⚠ 主应用暂无响应（可能正在启动）"
@@ -635,7 +714,7 @@ test_services() {
     
     # 测试管理后台
     log_info "测试管理后台..."
-    if curl -s http://localhost:3001 > /dev/null 2>&1; then
+    if curl -s http://127.0.0.1:3001 > /dev/null 2>&1; then
         log_info "  ✓ 管理后台(端口3001)响应正常"
     else
         log_warn "  ⚠ 管理后台暂无响应（可能正在启动）"
@@ -723,7 +802,7 @@ show_deployment_info() {
     echo "⚠️  重要提示:"
     echo "  - 所有服务已配置为开机自启"
     echo "  - Redis已启用持久化（RDB+AOF）"
-    echo "  - 防火墙已配置并启用"
+    echo "  - UFW规则已预配置（未启用），请按需启用或检查云厂商安全组"
     echo "  - 部署脚本已自动清理"
     echo ""
     echo "════════════════════════════════════════════════════════════"
@@ -761,6 +840,7 @@ prompt_reboot() {
 
 # 主函数
 main() {
+    trap handle_error ERR
     local START_TIME=$(date +%s)
     
     show_welcome
